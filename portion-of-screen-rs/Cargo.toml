@@ -18,6 +18,9 @@ features = [
     "Win32_Security",
 ]
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "2"
+
 [profile.release]
 opt-level = "s"
 lto = true

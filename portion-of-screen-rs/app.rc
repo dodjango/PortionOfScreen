@@ -1,0 +1,5 @@
+// Application icon (same ID as C++ original)
+1 ICON "..\\PortionOfScreen\\PortionOfScreen.ico"
+
+// Application manifest for DPI awareness
+1 24 "app.manifest"

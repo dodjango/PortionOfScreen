@@ -57,6 +57,10 @@ fn main() {
 unsafe fn register_class(instance: HINSTANCE) {
     let class_name = wide("PORTIONOFSCREEN");
 
+    let icon = LoadImageW(
+        instance, 1 as *const u16, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE,
+    ) as HICON;
+
     let wc = WNDCLASSEXW {
         cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -64,12 +68,12 @@ unsafe fn register_class(instance: HINSTANCE) {
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: instance,
-        hIcon: 0 as HICON,
+        hIcon: icon,
         hCursor: LoadCursorW(0 as HINSTANCE, IDC_ARROW),
         hbrBackground: (COLOR_WINDOW + 1) as HBRUSH,
         lpszMenuName: ptr::null(),
         lpszClassName: class_name.as_ptr(),
-        hIconSm: 0 as HICON,
+        hIconSm: icon,
     };
     RegisterClassExW(&wc);
 }

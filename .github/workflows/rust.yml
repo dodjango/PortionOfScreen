@@ -1,0 +1,29 @@
+name: Rust Build
+
+on:
+  push:
+    paths:
+      - 'portion-of-screen-rs/**'
+  pull_request:
+    paths:
+      - 'portion-of-screen-rs/**'
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Build
+      working-directory: portion-of-screen-rs
+      run: cargo build --release
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: portion-of-screen.exe
+        path: portion-of-screen-rs/target/release/portion-of-screen.exe
