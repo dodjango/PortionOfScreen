@@ -1,0 +1,48 @@
+services:
+  telegram-claude-bot:
+    build: .
+    container_name: telegram-claude-bot
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    environment:
+      - NODE_ENV=production
+      # Data directory inside container
+      - DATA_DIR=/data
+      # Default working directory
+      - DEFAULT_CWD=/projects
+
+    volumes:
+      # Persistent data (sessions DB, temp files)
+      - bot-data:/data
+
+      # --- PROJECT BIND MOUNTS ---
+      # Mount your host project directories here.
+      # Add one line per project you want Claude to access.
+      # Format: /host/path:/container/path
+      #
+      # Examples:
+      # - /home/user/myproject:/projects/myproject
+      # - /home/user/another-project:/projects/another-project
+      # - /home/user/code:/projects/code
+
+      # Uncomment and customize these:
+      # - /path/to/your/project1:/projects/project1
+      # - /path/to/your/project2:/projects/project2
+
+    # Optional: give the container access to host network
+    # (useful if MCP servers run on localhost)
+    # network_mode: host
+
+    # Optional: resource limits
+    # deploy:
+    #   resources:
+    #     limits:
+    #       memory: 4G
+    #       cpus: "2"
+
+volumes:
+  bot-data:
+    driver: local
