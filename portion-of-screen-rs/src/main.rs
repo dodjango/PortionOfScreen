@@ -10,13 +10,19 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemServices::SS_CENTER;
 use windows_sys::Win32::UI::Controls::BST_CHECKED;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_CONTROL, MOD_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const IDT_REDRAW: usize = 101;
 const IDC_OPTIONS: u32 = 1100;
 const POS_MIN_WIDTH: i32 = 320;
 const POS_MIN_HEIGHT: i32 = 200;
+
+// Hotkey ID for Ctrl+Shift+P (pause toggle)
+const HOTKEY_PAUSE: i32 = 1;
+const VK_P: u32 = 0x50;
 
 // Global state — same approach as the C++ original (single-threaded Win32 app)
 thread_local! {
@@ -26,6 +32,14 @@ thread_local! {
     static NEW_FOCUS_HWND: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
     static FOCUS_TIME: Cell<u32> = const { Cell::new(0) };
     static DIALOG_OPEN: Cell<bool> = const { Cell::new(false) };
+
+    // Pause state
+    static PAUSED: Cell<bool> = const { Cell::new(false) };
+    static PAUSE_BLUR: Cell<bool> = const { Cell::new(true) }; // true = blur, false = freeze
+    static CACHED_DC: Cell<HDC> = const { Cell::new(ptr::null_mut()) };
+    static CACHED_OLD_BMP: Cell<HGDIOBJ> = const { Cell::new(ptr::null_mut()) };
+    static CACHED_WIDTH: Cell<i32> = const { Cell::new(0) };
+    static CACHED_HEIGHT: Cell<i32> = const { Cell::new(0) };
 }
 
 /// Encode a &str as a null-terminated wide string (UTF-16).
@@ -115,6 +129,9 @@ unsafe fn init_instance(instance: HINSTANCE) -> bool {
 
     SetTimer(hwnd, IDT_REDRAW, 200, None);
 
+    // Register global hotkey: Ctrl+Shift+P to toggle pause
+    RegisterHotKey(hwnd, HOTKEY_PAUSE, (MOD_CONTROL | MOD_SHIFT) as u32, VK_P);
+
     true
 }
 
@@ -125,6 +142,13 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_HOTKEY => {
+            if wparam as i32 == HOTKEY_PAUSE {
+                toggle_pause(hwnd);
+            }
+            0
+        }
+
         WM_LBUTTONUP => {
             SetWindowPos(
                 hwnd,
@@ -139,7 +163,7 @@ unsafe extern "system" fn wnd_proc(
             let focus_mode = FOCUS_MODE.get();
             let pos = DEFAULT_POS.get();
 
-            if focus_mode {
+            if focus_mode && !PAUSED.get() {
                 SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
@@ -189,6 +213,11 @@ unsafe extern "system" fn wnd_proc(
 
         WM_TIMER => {
             if wparam == IDT_REDRAW {
+                // When paused, skip focus-following and live repainting
+                if PAUSED.get() {
+                    return 0;
+                }
+
                 if FOCUS_MODE.get() {
                     let fg = GetForegroundWindow();
                     if fg != hwnd {
@@ -238,27 +267,39 @@ unsafe extern "system" fn wnd_proc(
             let mut ps: PAINTSTRUCT = mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
 
-            let mut rect: RECT = mem::zeroed();
-            GetWindowRect(hwnd, &mut rect);
+            if PAUSED.get() {
+                // Draw from cached bitmap
+                let cached_dc = CACHED_DC.get();
+                if !cached_dc.is_null() {
+                    let w = CACHED_WIDTH.get();
+                    let h = CACHED_HEIGHT.get();
+                    BitBlt(hdc, 0, 0, w, h, cached_dc, 0, 0, SRCCOPY);
+                }
+            } else {
+                // Live capture from desktop
+                let mut rect: RECT = mem::zeroed();
+                GetWindowRect(hwnd, &mut rect);
 
-            let desktop = GetDesktopWindow();
-            let hdc_desktop = GetWindowDC(desktop);
+                let desktop = GetDesktopWindow();
+                let hdc_desktop = GetWindowDC(desktop);
 
-            let mut client_point = POINT { x: 0, y: 0 };
-            ClientToScreen(hwnd, &mut client_point);
+                let mut client_point = POINT { x: 0, y: 0 };
+                ClientToScreen(hwnd, &mut client_point);
 
-            BitBlt(
-                hdc,
-                0, 0,
-                rect.right - rect.left + 1,
-                rect.bottom - rect.top + 1,
-                hdc_desktop,
-                client_point.x,
-                client_point.y,
-                SRCCOPY,
-            );
+                BitBlt(
+                    hdc,
+                    0, 0,
+                    rect.right - rect.left + 1,
+                    rect.bottom - rect.top + 1,
+                    hdc_desktop,
+                    client_point.x,
+                    client_point.y,
+                    SRCCOPY,
+                );
 
-            ReleaseDC(desktop, hdc_desktop);
+                ReleaseDC(desktop, hdc_desktop);
+            }
+
             EndPaint(hwnd, &ps);
             0
         }
@@ -281,6 +322,8 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_DESTROY => {
+            UnregisterHotKey(hwnd, HOTKEY_PAUSE);
+            free_cached_frame();
             save_settings();
             PostQuitMessage(0);
             0
@@ -299,11 +342,123 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+// ── Pause / freeze / blur ────────────────────────────────────────────────
+
+unsafe fn toggle_pause(hwnd: HWND) {
+    if PAUSED.get() {
+        // Unpause
+        PAUSED.set(false);
+        free_cached_frame();
+
+        let title = wide("Portion of Screen");
+        SetWindowTextW(hwnd, title.as_ptr());
+
+        // Trigger an immediate repaint with live content
+        InvalidateRect(hwnd, ptr::null(), TRUE);
+    } else {
+        // Pause — capture the current frame
+        capture_frame(hwnd);
+        PAUSED.set(true);
+
+        let title = if PAUSE_BLUR.get() {
+            wide("Portion of Screen [Paused - Blurred]")
+        } else {
+            wide("Portion of Screen [Paused]")
+        };
+        SetWindowTextW(hwnd, title.as_ptr());
+
+        // Repaint once with the cached frame
+        InvalidateRect(hwnd, ptr::null(), TRUE);
+    }
+}
+
+unsafe fn capture_frame(hwnd: HWND) {
+    free_cached_frame();
+
+    let mut client_rect: RECT = mem::zeroed();
+    GetClientRect(hwnd, &mut client_rect);
+    let width = client_rect.right;
+    let height = client_rect.bottom;
+
+    if width <= 0 || height <= 0 {
+        return;
+    }
+
+    let desktop = GetDesktopWindow();
+    let hdc_desktop = GetWindowDC(desktop);
+
+    let mut client_point = POINT { x: 0, y: 0 };
+    ClientToScreen(hwnd, &mut client_point);
+
+    // Create a memory DC with the current desktop content at our position
+    let mem_dc = CreateCompatibleDC(hdc_desktop);
+    let mem_bmp = CreateCompatibleBitmap(hdc_desktop, width, height);
+    let old_bmp = SelectObject(mem_dc, mem_bmp);
+
+    BitBlt(mem_dc, 0, 0, width, height, hdc_desktop, client_point.x, client_point.y, SRCCOPY);
+
+    ReleaseDC(desktop, hdc_desktop);
+
+    // Apply blur if configured
+    if PAUSE_BLUR.get() {
+        blur_dc(mem_dc, width, height);
+    }
+
+    CACHED_DC.set(mem_dc);
+    CACHED_OLD_BMP.set(old_bmp);
+    CACHED_WIDTH.set(width);
+    CACHED_HEIGHT.set(height);
+}
+
+unsafe fn blur_dc(dc: HDC, width: i32, height: i32) {
+    // Blur by shrinking to 1/10 size and stretching back with HALFTONE interpolation.
+    // Two passes for a stronger blur effect.
+    let small_w = (width / 10).max(1);
+    let small_h = (height / 10).max(1);
+
+    let small_dc = CreateCompatibleDC(dc);
+    let small_bmp = CreateCompatibleBitmap(dc, small_w, small_h);
+    let old_small = SelectObject(small_dc, small_bmp);
+
+    SetStretchBltMode(small_dc, HALFTONE as i32);
+    SetStretchBltMode(dc, HALFTONE as i32);
+
+    // Pass 1: shrink then stretch
+    StretchBlt(small_dc, 0, 0, small_w, small_h, dc, 0, 0, width, height, SRCCOPY);
+    StretchBlt(dc, 0, 0, width, height, small_dc, 0, 0, small_w, small_h, SRCCOPY);
+
+    // Pass 2: repeat for stronger blur
+    StretchBlt(small_dc, 0, 0, small_w, small_h, dc, 0, 0, width, height, SRCCOPY);
+    StretchBlt(dc, 0, 0, width, height, small_dc, 0, 0, small_w, small_h, SRCCOPY);
+
+    SelectObject(small_dc, old_small);
+    DeleteObject(small_bmp);
+    DeleteDC(small_dc);
+}
+
+unsafe fn free_cached_frame() {
+    let dc = CACHED_DC.get();
+    if !dc.is_null() {
+        let old_bmp = CACHED_OLD_BMP.get();
+        if !old_bmp.is_null() {
+            // Restore original bitmap, get back the cached one for deletion
+            let cached_bmp = SelectObject(dc, old_bmp);
+            DeleteObject(cached_bmp);
+        }
+        DeleteDC(dc);
+        CACHED_DC.set(ptr::null_mut());
+        CACHED_OLD_BMP.set(ptr::null_mut());
+        CACHED_WIDTH.set(0);
+        CACHED_HEIGHT.set(0);
+    }
+}
+
 // ── Options dialog (built programmatically, no .rc file needed) ──────────
 
 const ID_FOCUS_RADIO: i32 = 2001;
 const ID_FIXED_RADIO: i32 = 2002;
 const ID_OK_BTN: i32 = 2003;
+const ID_BLUR_CHECK: i32 = 2004;
 
 unsafe fn show_options_dialog(parent: HWND) {
     let instance = GetModuleHandleW(ptr::null());
@@ -333,7 +488,7 @@ unsafe fn show_options_dialog(parent: HWND) {
         dlg_title.as_ptr(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT,
-        480, 400,
+        480, 430,
         parent,
         ptr::null_mut(),
         instance,
@@ -375,8 +530,9 @@ unsafe fn show_options_dialog(parent: HWND) {
         "Usage\r\n- Start Portion of Screen.\r\n- In Teams, select Share > Window > Portion of Screen.",
         16, 56, 430, 44, 0, font);
 
-    // Focus Mode radio button
     let btn_cls = wide("BUTTON");
+
+    // Focus Mode radio button
     let focus_text = wide("Focus Mode");
     let focus_radio = CreateWindowExW(
         0, btn_cls.as_ptr(), focus_text.as_ptr(),
@@ -406,26 +562,48 @@ unsafe fn show_options_dialog(parent: HWND) {
         "Only the area defined by the Portion of Screen window will be shared. You can resize and move this window while presenting. Send the window to the background by left clicking it.",
         32, 184, 410, 40, 0, font);
 
+    // ── Pause section ──
+    create_static(instance, dlg,
+        "Pause (Ctrl+Shift+P)",
+        16, 232, 430, 16, 0, font);
+
+    let blur_text = wide("Blur when paused (otherwise freeze last frame)");
+    let blur_check = CreateWindowExW(
+        0, btn_cls.as_ptr(), blur_text.as_ptr(),
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX as u32,
+        32, 252, 410, 18,
+        dlg, ID_BLUR_CHECK as HMENU, instance, ptr::null(),
+    );
+    SendMessageW(blur_check, WM_SETFONT, font as WPARAM, 1);
+
     // Notes
     create_static(instance, dlg,
         "Notes\r\n- You won't see the Portion of Screen window if it doesn't have the focus, but your audience will see its caption.\r\n- Close the Portion of Screen window to automatically stop sharing.",
-        16, 232, 430, 56, 0, font);
+        16, 282, 430, 56, 0, font);
+
+    // Latest version link
+    create_static(instance, dlg,
+        "Latest version: https://github.com/egonl/PortionOfScreen/releases",
+        16, 345, 430, 16, 0, font);
 
     // OK button
     let ok_text = wide("OK");
     let ok_btn = CreateWindowExW(
         0, btn_cls.as_ptr(), ok_text.as_ptr(),
         WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON as u32,
-        380, 330, 75, 25,
+        380, 370, 75, 25,
         dlg, ID_OK_BTN as HMENU, instance, ptr::null(),
     );
     SendMessageW(ok_btn, WM_SETFONT, font as WPARAM, 1);
 
-    // Set initial radio state
+    // Set initial control states
     if FOCUS_MODE.get() {
         SendMessageW(focus_radio, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
     } else {
         SendMessageW(fixed_radio, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
+    }
+    if PAUSE_BLUR.get() {
+        SendMessageW(blur_check, BM_SETCHECK, BST_CHECKED as WPARAM, 0);
     }
 
     // Simple modal loop: disable parent, run message loop until dialog closes
@@ -451,6 +629,7 @@ unsafe extern "system" fn dialog_proc(
     match msg {
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
+            let notification = ((wparam >> 16) & 0xFFFF) as u32;
             match id {
                 ID_FOCUS_RADIO => {
                     FOCUS_MODE.set(true);
@@ -458,6 +637,17 @@ unsafe extern "system" fn dialog_proc(
                 }
                 ID_FIXED_RADIO => {
                     FOCUS_MODE.set(false);
+                    0
+                }
+                ID_BLUR_CHECK => {
+                    if notification == BN_CLICKED {
+                        // Toggle: read current check state
+                        let state = SendMessageW(
+                            GetDlgItem(hwnd, ID_BLUR_CHECK),
+                            BM_GETCHECK, 0, 0,
+                        );
+                        PAUSE_BLUR.set(state == BST_CHECKED as isize);
+                    }
                     0
                 }
                 ID_OK_BTN => {
@@ -494,6 +684,7 @@ unsafe fn load_settings() {
     if result != 0 {
         DEFAULT_POS.set(RECT { left: 100, top: 100, right: 900, bottom: 700 });
         FOCUS_MODE.set(true);
+        PAUSE_BLUR.set(true);
         return;
     }
 
@@ -502,6 +693,7 @@ unsafe fn load_settings() {
     let right = reg_get_dword(hkey, "Right").unwrap_or(900);
     let bottom = reg_get_dword(hkey, "Bottom").unwrap_or(700);
     let focus = reg_get_dword(hkey, "FocusMode").unwrap_or(1);
+    let pause_blur = reg_get_dword(hkey, "PauseBlur").unwrap_or(1);
 
     DEFAULT_POS.set(RECT {
         left: left as i32,
@@ -510,6 +702,7 @@ unsafe fn load_settings() {
         bottom: bottom as i32,
     });
     FOCUS_MODE.set(focus != 0);
+    PAUSE_BLUR.set(pause_blur != 0);
 
     RegCloseKey(hkey);
 }
@@ -539,6 +732,7 @@ unsafe fn save_settings() {
     reg_set_dword(hkey, "Right", pos.right as u32);
     reg_set_dword(hkey, "Bottom", pos.bottom as u32);
     reg_set_dword(hkey, "FocusMode", if FOCUS_MODE.get() { 1 } else { 0 });
+    reg_set_dword(hkey, "PauseBlur", if PAUSE_BLUR.get() { 1 } else { 0 });
 
     RegCloseKey(hkey);
 }
